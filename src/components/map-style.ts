@@ -37,54 +37,48 @@ export function ensureProtocol() {
 
 // Protomaps' public daily planet build. PMTiles is a single cloud-optimized
 // file read via HTTP range requests, so the browser only fetches the byte
-// ranges for tiles actually on screen — no self-hosting needed to prototype.
+// ranges for tiles actually on screen - no self-hosting needed to prototype.
 //
-// THE URL CANNOT BE PINNED. Measured 2026-08-20: builds are deleted after about
-// five days. 20260815 through 20260819 answered 206; 20260813 and 20260810 were
-// both 404. A hardcoded date therefore works for under a week and then every
-// map in the app goes blank with nothing but a "Bad response code: 404" in the
-// console — which is exactly what happened to the pinned 20260810.
+// THE BROWSER NO LONGER TALKS TO THAT HOST. This used to walk back from today
+// until a daily build answered, fetching `build.protomaps.com` directly. The
+// builds are still there and still answer 206 to a server, but the host stopped
+// sending any `Access-Control-*` header and answers 403 to the preflight that a
+// `Range` request requires - so every candidate threw and every map in the app
+// rendered its unavailable state (measured 2026-12-02; the evidence is in
+// src/lib/basemap.ts).
 //
-// So the date is resolved at runtime: walk back from today until a build
-// answers. One tiny range request (a single byte) per candidate, memoized for
-// the page load, shared by every map.
+// So both halves moved behind our own origin, where CORS does not apply:
+// `/api/basemap` resolves which dated build is live, and
+// `/api/basemap/<file>` forwards the range requests. The date still cannot be
+// pinned - builds are deleted after about five days (measured 2026-08-20) - and
+// resolving it is now the server's job.
 //
-// This is a prototype-grade dependency and the lookback only papers over it.
-// Before real traffic we should copy one snapshot to our own storage — the same
-// hosted-now/self-host-later call docs/planner-research.md makes for Valhalla.
-const BUILD_HOST = "https://build.protomaps.com";
-const LOOKBACK_DAYS = 10;
-
-function buildDate(daysAgo: number): string {
-  const d = new Date();
-  d.setUTCDate(d.getUTCDate() - daysAgo);
-  return d.toISOString().slice(0, 10).replace(/-/g, "");
-}
-
+// Still a prototype-grade dependency: the planet build is 140 GB, so the
+// eventual answer is a regional extract in our own storage rather than a proxy.
 let basemapPromise: Promise<string | null> | null = null;
 
-async function probeBasemap(): Promise<string | null> {
-  for (let i = 0; i < LOOKBACK_DAYS; i++) {
-    const url = `${BUILD_HOST}/${buildDate(i)}.pmtiles`;
-    try {
-      // One byte is enough to prove the object exists, and a range request
-      // avoids pulling any real payload. A live build answers 206.
-      const res = await fetch(url, { headers: { Range: "bytes=0-0" } });
-      if (res.ok || res.status === 206) return `pmtiles://${url}`;
-    } catch {
-      // Network hiccup on one candidate is not fatal — try the next date.
-    }
+async function askForBasemap(): Promise<string | null> {
+  try {
+    const res = await fetch("/api/basemap", { cache: "no-store" });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { file?: unknown };
+    if (typeof body.file !== "string" || !/^\d{8}\.pmtiles$/.test(body.file)) return null;
+    // Absolute, because pmtiles resolves this string itself rather than
+    // against the document; and dated, so a new build is a new URL and the
+    // library cannot mix two files' byte offsets.
+    return `pmtiles://${window.location.origin}/api/basemap/${body.file}`;
+  } catch {
+    return null;
   }
-  return null;
 }
 
 /**
- * The pmtiles:// URL for a basemap that actually exists right now, or null when
- * no build in the lookback window answers. Memoized per page load: several maps
- * may mount, and they must not each re-probe.
+ * The pmtiles:// URL for a basemap that exists right now, or null when none
+ * does. Memoized per page load: several maps may mount, and they must not each
+ * ask.
  */
 export function resolveBasemapUrl(): Promise<string | null> {
-  if (!basemapPromise) basemapPromise = probeBasemap();
+  if (!basemapPromise) basemapPromise = askForBasemap();
   return basemapPromise;
 }
 
