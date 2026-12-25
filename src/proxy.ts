@@ -23,12 +23,62 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { requestVerdict } from "@/lib/access-gate";
 import { accessGateEnabled, accessPassword, fatalProblems } from "@/lib/deploy-config";
-import { logWarning } from "@/lib/log";
+import { logError, logWarning } from "@/lib/log";
+import {
+  FAILURE_WINDOW_MS,
+  GLOBAL_FAILURE_LIMIT,
+  SOURCE_FAILURE_LIMIT,
+  createLockMemory,
+  failureKeys,
+  isLocked,
+  remember,
+  retryAfterSeconds,
+  sourceOf,
+} from "@/lib/gate-throttle";
+import { rateLimit } from "@/lib/rate-limit-store";
 import { verifySharedSecret } from "@/lib/webhook-auth";
 
 const NO_STORE = { "cache-control": "no-store" };
 
-export function proxy(request: NextRequest) {
+/**
+ * Sources this instance already knows are over the limit (NOS-62).
+ *
+ * Module scope, so it dies with the instance - which is correct here and was the
+ * bug in NOS-10. There the Map WAS the limit, so a cold start reset it and the
+ * limit did not exist. Here the shared counter in Postgres is the limit and this
+ * only avoids asking it again for an answer it has already given.
+ */
+const lockedSources = createLockMemory();
+
+/**
+ * Count one failed password attempt and say whether the gate should now refuse
+ * outright. Only ever called after a wrong password, never on the way in.
+ *
+ * FAILS OPEN, DELIBERATELY. If the counter store is unreachable the request
+ * still gets a 401 - the password is still required, and what is lost is the
+ * throttle, not the lock. Failing closed would turn a database outage into a
+ * lockout of the only legitimate user, and this project spent two weeks of
+ * December with its database suspended (NOS-72), so that is a real state and not
+ * a hypothetical one.
+ */
+async function overFailureLimit(source: string): Promise<{ locked: boolean; retryAfterMs: number }> {
+  const keys = failureKeys(source);
+  const shared = { windowMs: FAILURE_WINDOW_MS, onStoreError: "allow" as const };
+
+  const [bySource, overall] = await Promise.all([
+    rateLimit(keys.source, { ...shared, limit: SOURCE_FAILURE_LIMIT }),
+    rateLimit(keys.all, { ...shared, limit: GLOBAL_FAILURE_LIMIT }),
+  ]);
+
+  if (bySource.ok && overall.ok) return { locked: false, retryAfterMs: 0 };
+  return {
+    locked: true,
+    // Whichever limit tripped, wait out its window.
+    retryAfterMs: Math.max(bySource.ok ? 0 : bySource.retryAfterMs, overall.ok ? 0 : overall.retryAfterMs),
+  };
+}
+
+export async function proxy(request: NextRequest) {
   const verdict = requestVerdict({
     path: request.nextUrl.pathname,
     // Recomputed per request rather than captured at module load, because it is
@@ -74,9 +124,33 @@ export function proxy(request: NextRequest) {
   // never the header: both are attacker-controlled text heading for a log, and
   // one of them is a credential guess that may be someone's real password
   // somewhere else.
-  const source = (request.headers.get("x-forwarded-for") ?? "").split(",")[0]?.trim() || "unknown";
+  const source = sourceOf(request.headers.get("x-forwarded-for"));
   const path = request.nextUrl.pathname;
+  const nowMs = Date.now();
+
+  // Already known to be over the limit: answered from memory, so a flood costs
+  // one counter write per window rather than one per request.
+  const known = lockedSources.get(source);
+  if (known !== undefined && isLocked(lockedSources, source, nowMs)) {
+    return tooManyAttempts(retryAfterSeconds(known, nowMs));
+  }
+
   logWarning("gate.refused", `Refused ${path} from ${source}.`, { path, source });
+
+  const { locked, retryAfterMs } = await overFailureLimit(source);
+  if (locked) {
+    remember(lockedSources, source, nowMs + retryAfterMs, nowMs);
+    // ERROR, and the event an alert policy keys on: this is the only line that
+    // says a sustained attempt is happening rather than that someone mistyped
+    // a password. It is written once per lock per instance, not per request,
+    // which is what keeps it a signal (NOS-62 criterion 3).
+    logError(
+      "gate.locked",
+      `Too many failed access attempts from ${source}; refusing for ${retryAfterSeconds(retryAfterMs, 0)}s.`,
+      { path, source, retryAfterSeconds: retryAfterSeconds(retryAfterMs, 0) },
+    );
+    return tooManyAttempts(retryAfterSeconds(retryAfterMs, 0));
+  }
 
   return new NextResponse("Authentication required.", {
     status: 401,
@@ -84,6 +158,22 @@ export function proxy(request: NextRequest) {
       ...NO_STORE,
       "content-type": "text/plain; charset=utf-8",
       "www-authenticate": 'Basic realm="Nostavel test environment", charset="UTF-8"',
+    },
+  });
+}
+
+/**
+ * 429, and NO `www-authenticate` header. Re-challenging a client that is being
+ * throttled invites the browser to prompt for the password again, which is an
+ * invitation to keep guessing.
+ */
+function tooManyAttempts(retryAfter: number): NextResponse {
+  return new NextResponse("Too many failed attempts. Try again later.", {
+    status: 429,
+    headers: {
+      ...NO_STORE,
+      "content-type": "text/plain; charset=utf-8",
+      "retry-after": String(retryAfter),
     },
   });
 }

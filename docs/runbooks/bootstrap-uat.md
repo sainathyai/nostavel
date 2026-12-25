@@ -552,8 +552,17 @@ alarm, which counts Cloud Scheduler passes only.
 - **Guest email only reaches you.** Resend rejects every recipient but the account
   owner until a sending domain is verified (NOS-12). A booking made for any other
   address will not get a confirmation.
-- **The access gate has no rate limit** (NOS-62). The password must be generated,
-  which is why step 9 says so.
+- **The access gate throttles guessing, and the password still has to be
+  generated** (NOS-62). Ten failed attempts from one source, or sixty from
+  everywhere, and the gate answers 429 for ten minutes; the correct password is
+  never throttled, so a lockout cannot shut you out. Two things this does not
+  do. The length check cannot tell a generated password from a memorable one -
+  `nostavel-uat-pwd` is sixteen characters and passes - so step 9 saying
+  "generated" is still what defends the gate, and the throttle only buys time.
+  And the counters are in the database: if it is unreachable the gate fails
+  open, meaning the password is still required and the throttle is not there.
+  A lockout is alerted on by email (`gate.locked`); a single wrong password is
+  not.
 - **The map basemap is down** for unrelated reasons (public Protomaps builds
   stopped allowing browser access), so map views will be blank.
 - **No error tracking or uptime alerting yet.** `payment.unresolved` still writes
