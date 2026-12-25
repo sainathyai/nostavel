@@ -73,7 +73,7 @@ is the HTTP request (headers and body). The `authorization` header is the sole g
 | T12 | Denial of service | No rate limiting on the webhook endpoint | No call to `rateLimit` anywhere in the route. An attacker can flood the endpoint with requests, each requiring a database write (even failed-auth requests do not write, but valid-secret requests always insert). | no -- see G2 |
 | T13 | Denial of service | Large JSON body exhausts memory | `request.json()` parses the full body (`route.ts:36`). No size limit is set in the route. Whether the framework or hosting platform imposes a limit on route handler bodies was not verified. | unverified |
 | T14 | Denial of service | Events without `event_id` accumulate without dedup | Events with no `externalId` are inserted unconditionally (`route.ts:46`). An attacker with the secret could flood with no-id events. | partly -- requires secret, but unbounded |
-| T15 | Elevation of privilege | Webhook route does not import `server-only` | The route file (`route.ts`) and `webhook-auth.ts` do not import `server-only`. Next.js API routes are server-only by convention, but the explicit import is the project standard for modules touching secrets. | partly -- see G4 |
+| T15 | Elevation of privilege | Webhook route does not import `server-only` | Both halves now do. `webhook-auth.ts` was fixed by NOS-15 (closing G4); `route.ts` by NOS-20, which also widened the convention test past `src/lib` so an API route is examined at all. | closed -- NOS-15 and NOS-20 |
 | T17 | Tampering | A `booking.refund` event is handled as a cancellation | `dispatch` sends both `booking.cancel` and `booking.refund` to `recordSupplierCancellation` (`route.ts:78-85`), which sets `status: "cancelled"` and writes a `webhook.booking.cancel` event (`booking-service.ts:670-687`). A refund that is not a cancellation (partial or goodwill refund on a stay that still stands) cancels the booking in our ledger. | no -- see G6 |
 | T16 | Tampering | Race: concurrent cancel webhook and guest-initiated cancel for the same booking | `recordSupplierCancellation` checks `row.status === "cancelled"` then writes. A concurrent `cancelBooking` could interleave, potentially creating two `cancellations` rows for the same booking. No database-level guard (no unique constraint on `cancellations.bookingId`). | partly -- see G5 |
 
@@ -82,13 +82,28 @@ is the HTTP request (headers and body). The `authorization` header is the sole g
 Filed as tickets on 2026-09-21: G1 → NOS-7, G2 → NOS-13, G3 → NOS-14, G4 → NOS-15,
 G5 → NOS-16, G6 → NOS-8. The ticket, not this table, is where the fix is tracked.
 
+**How the `server-only` boundary is enforced, and by what.** G4 and T15 are the
+only entries in this table whose fix is a one-line import, which makes them the
+easiest to undo by accident. They are held in place by
+`src/lib/server-only-boundary.test.ts`, a scan rather than a list of paths:
+
+| Ticket | What it did |
+|---|---|
+| NOS-15 | Added `import "server-only"` to `webhook-auth.ts`, closing G4 |
+| NOS-17 | Added the convention test, so the next secret-handling module is caught rather than remembered |
+| NOS-20 | Widened the scan to `src/app/api` and `src/auth.ts`, to any `*_SECRET` / `*_API_KEY` name, and to destructured reads - which is what finally closed T15's other half, the webhook route itself |
+
+NOS-20 is also why this paragraph exists: its review found that NOS-17 was cited
+in a code comment and nowhere in the repository's own documentation, so a reader
+without tracker access could not trace it.
+
 | # | Severity | Gap | Failure scenario | Proposed ticket (owner role, acceptance criterion) |
 |---|---|---|---|---|
 | G6 | Medium | Refund events cancel the booking (`route.ts:78-85`, `booking-service.ts:670-687`) | LiteAPI sends `booking.refund` for a partial refund on a stay that still goes ahead. Our ledger marks the booking cancelled, the guest's trip page shows it cancelled, and the audit event is recorded as a cancel. The guest may abandon a valid stay, and reconciliation against payouts is wrong. | backend-engineer: dispatch `booking.refund` to its own handler that records the refund and an event, and changes status only if the supplier status says cancelled. Label: `money`. |
 | G1 | Medium | `recordSupplierCancellation` writes are not atomic (`booking-service.ts:670-687`) | A process crash after `db.update(bookings).set({ status: "cancelled" })` but before `db.insert(cancellations)` leaves the booking marked cancelled with no cancellation record and no audit event. The nightly reconciler would need to detect and repair this, but it has no cancellation row to work from. | backend-engineer: wrap the three writes in `db.batch()` so they succeed or fail together. Label: `security`, `money`. |
 | G2 | Medium | No rate limiting on the webhook endpoint (`route.ts`) | An attacker who obtains the webhook secret (or during a secret leak window) can flood the endpoint, causing unbounded database inserts into `webhook_events`. Even without the secret, the constant-time comparison on every request consumes CPU. In the current sandbox-only deployment the practical risk is low. | backend-engineer: add rate limiting keyed on client IP, with a generous limit for legitimate LiteAPI retries (e.g. 60/min). Label: `security`. |
 | G3 | Low | Events without `event_id` are not dispatched but are stored without dedup (`route.ts:43-47`) | If LiteAPI ever sends a cancel/refund event without an `event_id` (contrary to their documented envelope), it would be stored but not processed, leaving a supplier cancellation invisible. The no-dispatch path is safe from double-processing but loses the event. | backend-engineer: log a warning when `event_id` is missing so ops can detect it. Label: `security`. |
-| G4 | Low | `webhook-auth.ts` does not import `server-only` (`webhook-auth.ts:1`) | The module uses `node:crypto` and handles secret comparison. It is server-only by nature (it uses Node APIs), but the project convention is to mark secret-handling modules explicitly. A bundler misconfiguration could theoretically include it in a client bundle, though `node:crypto` would fail at runtime. | backend-engineer: add `import "server-only"` to `webhook-auth.ts`. Label: `security`. |
+| G4 (closed, NOS-15) | Low | `webhook-auth.ts` does not import `server-only` (`webhook-auth.ts:1`) | The module uses `node:crypto` and handles secret comparison. It is server-only by nature (it uses Node APIs), but the project convention is to mark secret-handling modules explicitly. A bundler misconfiguration could theoretically include it in a client bundle, though `node:crypto` would fail at runtime. | backend-engineer: add `import "server-only"` to `webhook-auth.ts`. Label: `security`. |
 | G5 | Low | No unique constraint on `cancellations.bookingId` allows duplicate cancellation rows (`schema.ts:219-233`, `booking-service.ts:670-687`) | A concurrent guest-cancel and webhook-cancel for the same booking could both pass the `status === "cancelled"` check and each insert a `cancellations` row. The booking ends up with two cancellation records, potentially with different refund amounts, complicating reconciliation. In practice the race window is small and the sandbox has low concurrency. | backend-engineer: add a unique index on `cancellations.bookingId` or use `onConflictDoNothing`. Label: `security`, `money`. |
 
 ## Out of scope

@@ -10,6 +10,9 @@
 // like success to LiteAPI and be silently lost — and (b) be a no-op on a
 // redelivered `event_id`, which `webhook_events.external_id`'s unique
 // constraint enforces at the database level, not just in application logic.
+// Reads LITEAPI_WEBHOOK_SECRET. Named by threat T15 and left open by NOS-15,
+// which could not see API routes at all (NOS-20).
+import "server-only";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { webhookEvents } from "@/db/schema";
