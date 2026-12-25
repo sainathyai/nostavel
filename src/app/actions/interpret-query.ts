@@ -5,29 +5,11 @@ import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { clientIp } from "@/lib/rate-limit";
 import { rateLimit } from "@/lib/rate-limit-store";
 import { resolveDest, CATEGORY_SYNONYMS } from "@/lib/liteapi";
-import { DESTINATIONS } from "@/lib/destinations";
+import { buildSystemPrompt } from "@/lib/assistant/system-prompt";
 import type { Query } from "@/lib/query-url";
 import { InterpretQueryResultSchema, type InterpretQueryResult } from "@/lib/assistant/intent-schema";
 
 const anthropic = new Anthropic();
-
-const DESTINATION_HINTS = DESTINATIONS.map((d) => `${d.key} = ${d.label}`).join("\n");
-
-const SYSTEM_PROMPT = `You turn a traveler's natural-language search request into structured updates for a hotel search.
-
-Today's date: ${new Date().toISOString().slice(0, 10)}.
-
-Curated destination keys (prefer these when the request matches one):
-${DESTINATION_HINTS}
-
-For a city not in that list, put the plain city name in "dest" (e.g. "Austin") -- it will be resolved separately. If you cannot tell what destination is meant, leave "dest" null and ask a clarifying question instead of guessing.
-
-Category vocabulary (for "clientFilter.category"):
-${Object.entries(CATEGORY_SYNONYMS)
-  .map(([cat, syns]) => `${cat}: ${syns.join(", ")}`)
-  .join("\n")}
-
-Only set a SearchIntent or ClientFilterIntent field when the user's request actually implies a change -- leave everything else null. Price ceilings, specific amenities, and other asks the backend can't hard-filter on go into "notes" (for relevance re-ranking) and are also listed in "unmet" so the UI can be upfront about the limitation.`;
 
 export type InterpretQueryInput = {
   text: string;
@@ -66,10 +48,14 @@ export async function interpretQuery(input: InterpretQueryInput): Promise<Interp
     .filter(Boolean)
     .join("\n\n");
 
+  // Built per request: the date in it is the guest's today, not the date this
+  // module happened to load (NOS-1).
+  const system = buildSystemPrompt(CATEGORY_SYNONYMS);
+
   const response = await anthropic.messages.parse({
     model: "claude-sonnet-5",
     max_tokens: 1024,
-    system: SYSTEM_PROMPT,
+    system,
     output_config: {
       format: zodOutputFormat(InterpretQueryResultSchema),
       effort: "low",
