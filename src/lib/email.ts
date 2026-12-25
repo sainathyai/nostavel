@@ -3,6 +3,8 @@
 // Everything here is best-effort: a failed send is logged and swallowed so it
 // can never break a booking that has already been charged and confirmed.
 
+// Reads RESEND_API_KEY and sends it as a bearer token (NOS-20).
+import "server-only";
 import { describeThrown } from "./action-error";
 import { logError, logWarning } from "./log";
 

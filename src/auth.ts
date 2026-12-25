@@ -6,6 +6,10 @@
 // runs before credentials exist — each provider activates the moment its keys
 // land in .env.local. Sessions are DB-backed (the `sessions` table), so a login
 // survives restarts and we can later revoke/inspect sessions.
+// Reads AUTH_GOOGLE_SECRET and RESEND_API_KEY. Was protected only
+// transitively, through its `@/db` import, which is not a boundary anyone
+// declared (NOS-20).
+import "server-only";
 import NextAuth, { type NextAuthConfig } from "next-auth";
 import Google from "next-auth/providers/google";
 import Resend from "next-auth/providers/resend";

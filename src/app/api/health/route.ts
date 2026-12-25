@@ -14,6 +14,8 @@
 // weaknesses; and the probe makes this app run a query on demand, which is not
 // a lever to hand to anonymous callers. Same `Authorization: Bearer <CRON_SECRET>`
 // the sweeper and the reconciler use, compared the same constant-time way.
+// Compares CRON_SECRET to decide whether to answer the deep check (NOS-20).
+import "server-only";
 import { sql } from "drizzle-orm";
 import { db } from "@/db";
 import { buildHealth, type DatabaseCheck } from "@/lib/health";
