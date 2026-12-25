@@ -9,6 +9,32 @@ export function isEnvFile(path) {
   return base.startsWith(".env") && base !== ".env.example";
 }
 
+/**
+ * Basenames a cloud service-account key arrives with. Mirrors the list in
+ * `.dockerignore`, which is the build-context half of the same hole (NOS-60
+ * finding L4): such a key is a `.json` with a private key inside it, so it
+ * matches none of the extension rules below. A blanket `*.json` is not
+ * available - the build needs `package.json`, `tsconfig.json` and
+ * `src/data/*.json` - so these are the names, not the extension.
+ */
+const SERVICE_ACCOUNT_KEY_NAMES = [
+  /service-account.*\.json$/i,
+  /credentials.*\.json$/i,
+  /^gcp-.*\.json$/i,
+  /^gcloud-.*\.json$/i,
+  // The name the Google Cloud console actually hands you when you download a
+  // key: the project id, a dash, and 12 hex characters. This one is not in
+  // `.dockerignore` and is the name a key is most likely to arrive under,
+  // because it is the default nobody renames.
+  /^[a-z0-9][a-z0-9-]*-[0-9a-f]{12}\.json$/,
+];
+
+/** Whether a repo-relative path names a cloud service-account key. */
+export function isServiceAccountKey(path) {
+  const base = path.split("/").pop() ?? "";
+  return SERVICE_ACCOUNT_KEY_NAMES.some((re) => re.test(base));
+}
+
 /** Why a repo-relative path may not be committed, or null if it may. */
 export function pathViolation(path) {
   if (isEnvFile(path)) return "env file (only .env.example may be committed)";
@@ -19,6 +45,7 @@ export function pathViolation(path) {
   if (path === "analysis/pricing-observations.md") return "raw supplier pricing notes";
   if (path.startsWith("design-assets/")) return "design source file (export the asset into public/)";
   if (/\.(pem|key|p12|pfx)$/i.test(path)) return "private key or certificate";
+  if (isServiceAccountKey(path)) return "cloud service-account key (a .json with a private key in it)";
   return null;
 }
 

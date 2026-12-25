@@ -32,6 +32,9 @@ gcp-*.json
 gcloud-*.json
 *-credentials.json
 *credentials*.json
+# The name the console hands you by default: project id, dash, 12 hex chars.
+# Mirrored by isServiceAccountKey() in scripts/agent-guards/patterns.mjs.
+*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].json
 
 # Rebuilt inside the image; copying a host build would mix a Windows build into
 # a Linux one.
